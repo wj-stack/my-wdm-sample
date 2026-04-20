@@ -1,3 +1,3 @@
 {
-  "feature_directory": "specs/001-vmx-ept-hypervisor"
+  "feature_directory": "specs/002-guest-vmexit-hypercall"
 }
