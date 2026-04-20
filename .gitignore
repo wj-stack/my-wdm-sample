@@ -1,0 +1,43 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+*.rlib
+*.prof*
+
+# Python (if tooling)
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# IDE / editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs & temp
+*.log
+*.tmp
+*.temp
+
+# Secrets / local env
+.env
+.env.*
+!.env.example
+
+# Windows / WDK / VS build cruft (if generated outside target/)
+*.obj
+*.exp
+*.ilk
+*.user
+*.suo
+*.VC.db
+*.VC.opendb
