@@ -8,6 +8,7 @@ use wdk_sys::{
     ntddk::{KeGetCurrentProcessorNumberEx, KeIpiGenericCall},
 };
 
+use crate::hv::caps::{VmxInitPartialStage, log_partial_init_failure};
 use crate::hv::per_cpu::{PerCpuVmxContext, allocate_context, free_context};
 use crate::hv::state::HypervisorGlobals;
 use crate::hv::vmcs::{vmclear, vmptrld};
@@ -59,6 +60,7 @@ unsafe extern "C" fn enable_on_cpu(arg: ULONG_PTR) -> ULONG_PTR {
             ctx.vmxon_ok = true;
         }
         Err(()) => {
+            log_partial_init_failure(VmxInitPartialStage::Vmxon, idx);
             work.first_status
                 .store(STATUS_UNSUCCESSFUL, Ordering::SeqCst);
             unsafe { clear_vmx_in_cr4() };
@@ -67,6 +69,7 @@ unsafe extern "C" fn enable_on_cpu(arg: ULONG_PTR) -> ULONG_PTR {
     }
 
     if unsafe { vmclear(ctx.vmcs_pa).is_err() } {
+        log_partial_init_failure(VmxInitPartialStage::Vmclear, idx);
         let _ = unsafe { vmxoff() };
         ctx.vmxon_ok = false;
         unsafe { clear_vmx_in_cr4() };
@@ -76,6 +79,7 @@ unsafe extern "C" fn enable_on_cpu(arg: ULONG_PTR) -> ULONG_PTR {
     }
 
     if unsafe { vmptrld(ctx.vmcs_pa).is_err() } {
+        log_partial_init_failure(VmxInitPartialStage::Vmptrld, idx);
         let _ = unsafe { vmxoff() };
         ctx.vmxon_ok = false;
         ctx.vmcs_loaded = false;

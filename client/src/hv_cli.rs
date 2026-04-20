@@ -4,11 +4,14 @@ use std::ffi::c_void;
 
 use anyhow::Context;
 use shared_contract::{
-    AccessEventRecord, HV_MAX_WHITELIST_RANGES, HvArmPageInput, HvCapabilities, HvDisarmPageInput,
-    HvInvokeHypercallInput, HvInvokeHypercallOutput, HvSetWhitelistInput, HvStartInput,
-    HvStartOutput, HvStopOutput, HvTraceHeader, HvWhitelistRange, IOCTL_HV_ARM_PAGE,
+    AccessEventRecord, HV_MAX_PROCESS_MEMORY_BYTES, HV_MAX_WHITELIST_RANGES, HV_PROCESS_MEM_FLAG_READ,
+    HV_PROCESS_MEM_FLAG_WRITE, HvArmPageInput, HvCapabilities, HvDisarmPageInput,
+    HvInvokeHypercallInput, HvInvokeHypercallOutput, HvProcessMemoryIoctlInput,
+    HvProcessMemoryIoctlOutput, HvSetWhitelistInput, HvStartInput, HvStartOutput, HvStopOutput,
+    HvTraceHeader, HvTranslateVaInput, HvTranslateVaOutput, HvWhitelistRange, IOCTL_HV_ARM_PAGE,
     IOCTL_HV_DISARM_PAGE, IOCTL_HV_GET_TRACE, IOCTL_HV_INVOKE_HYPERCALL, IOCTL_HV_QUERY_CAPS,
-    IOCTL_HV_SET_WHITELIST, IOCTL_HV_START, IOCTL_HV_STOP,
+    IOCTL_HV_READ_PROCESS_MEMORY, IOCTL_HV_SET_WHITELIST, IOCTL_HV_START, IOCTL_HV_STOP,
+    IOCTL_HV_TRANSLATE_VA, IOCTL_HV_WRITE_PROCESS_MEMORY,
 };
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::IO::DeviceIoControl;
@@ -54,6 +57,31 @@ pub enum HvCommands {
         length: u64,
         #[arg(long, default_value = "0")]
         cookie: u64,
+    },
+    /// IOCTL_HV_TRANSLATE_VA（002：PID + 用户 VA → GPA）
+    TranslateVa {
+        #[arg(long)]
+        pid: u64,
+        #[arg(long)]
+        va: u64,
+    },
+    /// IOCTL_HV_READ_PROCESS_MEMORY（002：当前为占位，返回 `STATUS_NOT_IMPLEMENTED`）
+    ReadProcessMemory {
+        #[arg(long)]
+        pid: u64,
+        #[arg(long)]
+        va: u64,
+        #[arg(long, default_value = "64")]
+        length: u64,
+    },
+    /// IOCTL_HV_WRITE_PROCESS_MEMORY（002：占位）
+    WriteProcessMemory {
+        #[arg(long)]
+        pid: u64,
+        #[arg(long)]
+        va: u64,
+        #[arg(long, default_value = "64")]
+        length: u64,
     },
 }
 
@@ -331,6 +359,137 @@ pub fn run_hv(h: &HANDLE, cmd: HvCommands) -> anyhow::Result<()> {
                 "hypercall: status={:#x} bytes={}",
                 out.status_code, out.bytes_processed
             );
+        }
+        HvCommands::TranslateVa { pid, va } => {
+            let inp = HvTranslateVaInput {
+                struct_size: std::mem::size_of::<HvTranslateVaInput>() as u32,
+                flags: 0,
+                process_id: pid,
+                virtual_address: va,
+            };
+            let mut buffer = vec![
+                0u8;
+                std::mem::size_of::<HvTranslateVaInput>()
+                    .max(std::mem::size_of::<HvTranslateVaOutput>())
+            ];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (&raw const inp).cast::<u8>(),
+                    buffer.as_mut_ptr(),
+                    std::mem::size_of::<HvTranslateVaInput>(),
+                );
+            }
+            let mut ret = 0u32;
+            unsafe {
+                DeviceIoControl(
+                    *h,
+                    IOCTL_HV_TRANSLATE_VA,
+                    Some(buffer.as_ptr().cast::<c_void>()),
+                    std::mem::size_of::<HvTranslateVaInput>() as u32,
+                    Some(buffer.as_mut_ptr().cast::<c_void>()),
+                    std::mem::size_of::<HvTranslateVaOutput>() as u32,
+                    Some(std::ptr::from_mut(&mut ret)),
+                    None,
+                )
+                .context("IOCTL_HV_TRANSLATE_VA")?;
+            }
+            let out: HvTranslateVaOutput =
+                unsafe { std::ptr::read_unaligned(buffer.as_ptr().cast()) };
+            println!(
+                "translate-va: status_code={} gpa_page={:#x} offset_in_page={} page_kind={}",
+                out.status_code, out.gpa_page, out.offset_in_page, out.page_kind
+            );
+        }
+        HvCommands::ReadProcessMemory { pid, va, length } => {
+            if length == 0 || length > HV_MAX_PROCESS_MEMORY_BYTES as u64 {
+                anyhow::bail!("length must be 1..={HV_MAX_PROCESS_MEMORY_BYTES}");
+            }
+            let inp = HvProcessMemoryIoctlInput {
+                struct_size: std::mem::size_of::<HvProcessMemoryIoctlInput>() as u32,
+                flags: HV_PROCESS_MEM_FLAG_READ,
+                process_id: pid,
+                virtual_address: va,
+                length,
+            };
+            let out_sz = std::mem::size_of::<HvProcessMemoryIoctlOutput>() + length as usize;
+            let mut buffer = vec![0u8; std::mem::size_of::<HvProcessMemoryIoctlInput>().max(out_sz)];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (&raw const inp).cast::<u8>(),
+                    buffer.as_mut_ptr(),
+                    std::mem::size_of::<HvProcessMemoryIoctlInput>(),
+                );
+            }
+            let mut ret = 0u32;
+            let r = unsafe {
+                DeviceIoControl(
+                    *h,
+                    IOCTL_HV_READ_PROCESS_MEMORY,
+                    Some(buffer.as_ptr().cast::<c_void>()),
+                    std::mem::size_of::<HvProcessMemoryIoctlInput>() as u32,
+                    Some(buffer.as_mut_ptr().cast::<c_void>()),
+                    out_sz as u32,
+                    Some(std::ptr::from_mut(&mut ret)),
+                    None,
+                )
+            };
+            match r {
+                Ok(()) => {
+                    let out: HvProcessMemoryIoctlOutput =
+                        unsafe { std::ptr::read_unaligned(buffer.as_ptr().cast()) };
+                    println!(
+                        "read-process-memory: ioctl_status ok, out_status={} bytes_completed={}",
+                        out.status_code, out.bytes_completed
+                    );
+                }
+                Err(e) => {
+                    println!("read-process-memory: {e:?} (expected until EPT 闭环实现)");
+                }
+            }
+        }
+        HvCommands::WriteProcessMemory { pid, va, length } => {
+            if length == 0 || length > HV_MAX_PROCESS_MEMORY_BYTES as u64 {
+                anyhow::bail!("length must be 1..={HV_MAX_PROCESS_MEMORY_BYTES}");
+            }
+            let inp = HvProcessMemoryIoctlInput {
+                struct_size: std::mem::size_of::<HvProcessMemoryIoctlInput>() as u32,
+                flags: HV_PROCESS_MEM_FLAG_WRITE,
+                process_id: pid,
+                virtual_address: va,
+                length,
+            };
+            let mut buffer = vec![0u8; std::mem::size_of::<HvProcessMemoryIoctlInput>()];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (&raw const inp).cast::<u8>(),
+                    buffer.as_mut_ptr(),
+                    buffer.len(),
+                );
+            }
+            let mut ret = 0u32;
+            let r = unsafe {
+                DeviceIoControl(
+                    *h,
+                    IOCTL_HV_WRITE_PROCESS_MEMORY,
+                    Some(buffer.as_ptr().cast::<c_void>()),
+                    buffer.len() as u32,
+                    Some(buffer.as_mut_ptr().cast::<c_void>()),
+                    std::mem::size_of::<HvProcessMemoryIoctlOutput>() as u32,
+                    Some(std::ptr::from_mut(&mut ret)),
+                    None,
+                )
+            };
+            match r {
+                Ok(()) => {
+                    let out: HvProcessMemoryIoctlOutput =
+                        unsafe { std::ptr::read_unaligned(buffer.as_ptr().cast()) };
+                    println!(
+                        "write-process-memory: out_status={} bytes_completed={}",
+                        out.status_code, out.bytes_completed
+                    );
+                }
+                Err(e) => println!("write-process-memory: {e:?} (占位)"),
+            }
         }
     }
     Ok(())

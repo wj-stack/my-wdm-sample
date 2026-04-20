@@ -166,6 +166,23 @@ pub unsafe fn set_leaf_trap_mask(
     Ok(())
 }
 
+/// 清除 GPA 页在 EPT 叶上的读/写权限（`trap_mask` 语义同 `set_leaf_trap_mask`）。
+pub unsafe fn strip_gpa_page_permissions(
+    bundle: &EptBundle,
+    host_pfn: u64,
+    trap_mask: u32,
+) -> Result<(), wdk_sys::NTSTATUS> {
+    unsafe { set_leaf_trap_mask(bundle, host_pfn, trap_mask) }
+}
+
+/// 恢复 GPA 页为全 RWX（与 `strip_gpa_page_permissions` 配对）。
+pub unsafe fn restore_gpa_page_full_rwx(
+    bundle: &EptBundle,
+    host_pfn: u64,
+) -> Result<(), wdk_sys::NTSTATUS> {
+    unsafe { set_leaf_full_rwx(bundle, host_pfn) }
+}
+
 /// 恢复叶为全 RWX（disarm）。
 pub unsafe fn set_leaf_full_rwx(
     bundle: &EptBundle,

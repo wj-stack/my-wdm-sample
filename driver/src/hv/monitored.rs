@@ -24,7 +24,12 @@ pub unsafe fn arm_page(g: &mut HypervisorGlobals, inp: &HvArmPageInput) -> wdk_s
         return STATUS_INVALID_PARAMETER;
     }
     match unsafe { ept::set_leaf_trap_mask(bundle, inp.host_pfn, inp.trap_mask) } {
-        Ok(()) => STATUS_SUCCESS,
+        Ok(()) => {
+            if !g.monitored_pfns.contains(&inp.host_pfn) {
+                g.monitored_pfns.push(inp.host_pfn);
+            }
+            STATUS_SUCCESS
+        }
         Err(e) => e,
     }
 }
@@ -33,10 +38,12 @@ pub unsafe fn disarm_page(g: &mut HypervisorGlobals, host_pfn: u64) -> wdk_sys::
     let Some(bundle) = g.ept.as_mut() else {
         return STATUS_INVALID_PARAMETER;
     };
-    match unsafe { ept::set_leaf_full_rwx(bundle, host_pfn) } {
+    let st = match unsafe { ept::set_leaf_full_rwx(bundle, host_pfn) } {
         Ok(()) => STATUS_SUCCESS,
         Err(e) => e,
-    }
+    };
+    g.monitored_pfns.retain(|&p| p != host_pfn);
+    st
 }
 
 /// 教学占位：拒绝明显冲突 PFN（可扩展为扫描驱动自有物理页）。

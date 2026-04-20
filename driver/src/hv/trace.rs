@@ -74,6 +74,17 @@ impl TraceRing {
 static mut TRACE: core::mem::MaybeUninit<TraceRing> = core::mem::MaybeUninit::uninit();
 static TRACE_INIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// 里程碑：`exit_reason` 高字节 `0xFF` 表示非硬件 VM-exit 的诊断记录（VA/EPT/MTF 等）。
+pub fn push_milestone(kind: u32, detail: u64, guest_pfn: u64) {
+    let r = AccessEventRecord {
+        exit_reason: 0xFF00_0000 | (kind & 0xFFFF),
+        exit_qualification: detail,
+        guest_physical_pfn: guest_pfn,
+        timestamp: 0,
+    };
+    unsafe { trace_global().push(r) };
+}
+
 pub fn trace_global() -> &'static mut TraceRing {
     unsafe {
         if !TRACE_INIT.load(core::sync::atomic::Ordering::Acquire) {

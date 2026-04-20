@@ -1,6 +1,6 @@
 # my-wdm-sample
 
-基于 [windows-drivers-rs](https://github.com/microsoft/windows-drivers-rs) 的 **WDM** 工作区示例：内核驱动、用户态 IOCTL 客户端，以及 `no_std` 的 **shared-contract** IOCTL 与结构体定义。驱动在最小 Ping/Echo 能力之上，包含 **Intel VT-x / EPT** 方向的实验性 hypervisor 模块；详细设计与用户故事见 `specs/001-vmx-ept-hypervisor/`。
+基于 [windows-drivers-rs](https://github.com/microsoft/windows-drivers-rs) 的 **WDM** 工作区示例：内核驱动、用户态 IOCTL 客户端，以及 `no_std` 的 **shared-contract** IOCTL 与结构体定义。驱动在最小 Ping/Echo 能力之上，包含 **Intel VT-x / EPT** 方向的实验性 hypervisor 模块；001 规格见 `specs/001-vmx-ept-hypervisor/`。**002**（Guest VM-exit、hypercall、PID/VA 翻译与无痕 IOCTL 骨架）见 `specs/002-guest-vmexit-hypercall/`；`CONTRACT_VERSION` 在 `shared-contract` 中维护（当前 **0.3.0** 起含 `IOCTL_HV_TRANSLATE_VA` 等增量 IOCTL）。
 
 **许可**：各 crate 的 `Cargo.toml` 中声明（例如 `MIT OR Apache-2.0`）。
 

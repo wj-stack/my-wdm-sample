@@ -27,10 +27,14 @@ static GLOBAL_ALLOCATOR: WdkAllocator = WdkAllocator;
 
 use shared_contract::{
     AccessEventRecord, ECHO_MAX_LEN, HvArmPageInput, HvCapabilities, HvDisarmPageInput,
-    HvInvokeHypercallInput, HvInvokeHypercallOutput, HvSetWhitelistInput, HvStartInput,
-    HvStartOutput, HvStopOutput, HvTraceHeader, IOCTL_ECHO, IOCTL_HV_ARM_PAGE,
+    HvInvokeHypercallInput, HvInvokeHypercallOutput, HvProcessMemoryIoctlInput,
+    HvProcessMemoryIoctlOutput, HvSetWhitelistInput, HvStartInput, HvStartOutput, HvStopOutput,
+    HvTraceHeader, HvTranslateVaInput, HvTranslateVaOutput, IOCTL_ECHO, IOCTL_HV_ARM_PAGE,
     IOCTL_HV_DISARM_PAGE, IOCTL_HV_GET_TRACE, IOCTL_HV_INVOKE_HYPERCALL, IOCTL_HV_QUERY_CAPS,
-    IOCTL_HV_SET_WHITELIST, IOCTL_HV_START, IOCTL_HV_STOP, IOCTL_PING, PING_RESPONSE_U32,
+    IOCTL_HV_READ_PROCESS_MEMORY, IOCTL_HV_SET_WHITELIST, IOCTL_HV_START, IOCTL_HV_STOP,
+    IOCTL_HV_TRANSLATE_VA, IOCTL_HV_WRITE_PROCESS_MEMORY, HV_MAX_PROCESS_MEMORY_BYTES,
+    HV_PROCESS_MEM_FLAG_READ, HV_PROCESS_MEM_FLAG_WRITE, HV_PROCESS_MEM_OK,
+    IOCTL_PING, PING_RESPONSE_U32,
 };
 
 const IRP_MJ_CREATE_INDEX: usize = 0x00;
@@ -105,6 +109,7 @@ unsafe extern "C" fn dispatch_device_control(
     let output_len = device_io_control.OutputBufferLength as usize;
     let system_buffer = unsafe { (*irp).AssociatedIrp.SystemBuffer.cast::<u8>() };
 
+    // FR-001：001 既有 IOCTL 码与语义保持不变；002 增量为 `IOCTL_HV_TRANSLATE_VA` 等（见 `shared-contract`）。
     match ioctl_code {
         IOCTL_PING => {
             if output_len < size_of::<u32>() {
@@ -163,7 +168,8 @@ unsafe extern "C" fn dispatch_device_control(
             if system_buffer.is_null() {
                 return unsafe { complete_request(irp, STATUS_INVALID_PARAMETER, 0) };
             }
-            let st = unsafe { crate::hv::state::try_start() };
+            let inp = unsafe { system_buffer.cast::<HvStartInput>().read_unaligned() };
+            let st = unsafe { crate::hv::state::try_start(inp.flags) };
             let out = HvStartOutput {
                 struct_size: size_of::<HvStartOutput>() as u32,
                 status_code: st as u32,
@@ -266,6 +272,132 @@ unsafe extern "C" fn dispatch_device_control(
                 crate::hv::whitelist::whitelist_global().replace(&inp.ranges, n);
             }
             unsafe { complete_request(irp, STATUS_SUCCESS, 0) }
+        }
+        IOCTL_HV_TRANSLATE_VA => {
+            if input_len < size_of::<HvTranslateVaInput>() {
+                return unsafe { complete_request(irp, STATUS_INVALID_PARAMETER, 0) };
+            }
+            if output_len < size_of::<HvTranslateVaOutput>() {
+                return unsafe { complete_request(irp, STATUS_BUFFER_TOO_SMALL, 0) };
+            }
+            if system_buffer.is_null() {
+                return unsafe { complete_request(irp, STATUS_INVALID_PARAMETER, 0) };
+            }
+            let inp = unsafe { system_buffer.cast::<HvTranslateVaInput>().read_unaligned() };
+            if inp.struct_size < size_of::<HvTranslateVaInput>() as u32 {
+                return unsafe { complete_request(irp, STATUS_INVALID_PARAMETER, 0) };
+            }
+            let out = unsafe {
+                crate::hv::va_to_gpa::translate_user_va_to_gpa(inp.process_id, inp.virtual_address)
+            };
+            unsafe {
+                system_buffer.cast::<HvTranslateVaOutput>().write_unaligned(out);
+            }
+            unsafe { complete_request(irp, STATUS_SUCCESS, size_of::<HvTranslateVaOutput>()) }
+        }
+        IOCTL_HV_READ_PROCESS_MEMORY => {
+            if input_len < size_of::<HvProcessMemoryIoctlInput>() {
+                return unsafe { complete_request(irp, STATUS_INVALID_PARAMETER, 0) };
+            }
+            if output_len < size_of::<HvProcessMemoryIoctlOutput>() {
+                return unsafe { complete_request(irp, STATUS_BUFFER_TOO_SMALL, 0) };
+            }
+            if system_buffer.is_null() {
+                return unsafe { complete_request(irp, STATUS_INVALID_PARAMETER, 0) };
+            }
+            let inp = unsafe {
+                system_buffer
+                    .cast::<HvProcessMemoryIoctlInput>()
+                    .read_unaligned()
+            };
+            if inp.struct_size < size_of::<HvProcessMemoryIoctlInput>() as u32 {
+                return unsafe { complete_request(irp, STATUS_INVALID_PARAMETER, 0) };
+            }
+            if (inp.flags & HV_PROCESS_MEM_FLAG_READ) == 0 || (inp.flags & HV_PROCESS_MEM_FLAG_WRITE) != 0
+            {
+                return unsafe { complete_request(irp, STATUS_INVALID_PARAMETER, 0) };
+            }
+            if inp.length == 0 || inp.length > HV_MAX_PROCESS_MEMORY_BYTES as u64 {
+                return unsafe { complete_request(irp, STATUS_INVALID_PARAMETER, 0) };
+            }
+            if output_len < size_of::<HvProcessMemoryIoctlOutput>() + inp.length as usize {
+                return unsafe { complete_request(irp, STATUS_BUFFER_TOO_SMALL, 0) };
+            }
+            let header_sz = size_of::<HvProcessMemoryIoctlOutput>();
+            let out_slice = unsafe {
+                core::slice::from_raw_parts_mut(
+                    system_buffer.add(header_sz),
+                    inp.length as usize,
+                )
+            };
+            let out = unsafe { crate::hv::stealth_session::read_process_memory_into(&inp, out_slice) };
+            unsafe {
+                system_buffer
+                    .cast::<HvProcessMemoryIoctlOutput>()
+                    .write_unaligned(out);
+            }
+            let st = if out.status_code == HV_PROCESS_MEM_OK {
+                STATUS_SUCCESS
+            } else {
+                STATUS_UNSUCCESSFUL
+            };
+            unsafe {
+                complete_request(
+                    irp,
+                    st,
+                    header_sz + out.bytes_completed as usize,
+                )
+            }
+        }
+        IOCTL_HV_WRITE_PROCESS_MEMORY => {
+            if input_len < size_of::<HvProcessMemoryIoctlInput>() {
+                return unsafe { complete_request(irp, STATUS_INVALID_PARAMETER, 0) };
+            }
+            if output_len < size_of::<HvProcessMemoryIoctlOutput>() {
+                return unsafe { complete_request(irp, STATUS_BUFFER_TOO_SMALL, 0) };
+            }
+            if system_buffer.is_null() {
+                return unsafe { complete_request(irp, STATUS_INVALID_PARAMETER, 0) };
+            }
+            let inp = unsafe {
+                system_buffer
+                    .cast::<HvProcessMemoryIoctlInput>()
+                    .read_unaligned()
+            };
+            if inp.struct_size < size_of::<HvProcessMemoryIoctlInput>() as u32 {
+                return unsafe { complete_request(irp, STATUS_INVALID_PARAMETER, 0) };
+            }
+            if (inp.flags & HV_PROCESS_MEM_FLAG_WRITE) == 0 {
+                return unsafe { complete_request(irp, STATUS_INVALID_PARAMETER, 0) };
+            }
+            if input_len < size_of::<HvProcessMemoryIoctlInput>() + inp.length as usize {
+                return unsafe { complete_request(irp, STATUS_INVALID_PARAMETER, 0) };
+            }
+            let header_sz = size_of::<HvProcessMemoryIoctlInput>();
+            let in_slice = unsafe {
+                core::slice::from_raw_parts(
+                    system_buffer.add(header_sz),
+                    inp.length as usize,
+                )
+            };
+            let out = unsafe { crate::hv::stealth_session::write_process_memory_from(&inp, in_slice) };
+            unsafe {
+                system_buffer
+                    .cast::<HvProcessMemoryIoctlOutput>()
+                    .write_unaligned(out);
+            }
+            let st = if out.status_code == HV_PROCESS_MEM_OK {
+                STATUS_SUCCESS
+            } else {
+                STATUS_UNSUCCESSFUL
+            };
+            unsafe {
+                complete_request(
+                    irp,
+                    st,
+                    size_of::<HvProcessMemoryIoctlOutput>(),
+                )
+            }
         }
         IOCTL_HV_INVOKE_HYPERCALL => {
             if input_len < size_of::<HvInvokeHypercallInput>() {

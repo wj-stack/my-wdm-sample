@@ -125,3 +125,20 @@ pub fn detect_third_party_hypervisor_by_cpuid() -> bool {
 pub fn vmx_basic_revision() -> u32 {
     unsafe { rdmsr(IA32_VMX_BASIC) as u32 & 0x7FFF_FFFF }
 }
+
+/// 每 CPU `VMXON`→`VMCLEAR`→`VMPTRLD` 链路的失败阶段（对齐 T012 / FR-002 诊断）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VmxInitPartialStage {
+    Vmxon,
+    Vmclear,
+    Vmptrld,
+}
+
+/// 部分初始化失败时输出可检索日志（WinDbg / 调试打印）；不改变返回码语义。
+pub fn log_partial_init_failure(stage: VmxInitPartialStage, cpu_index: usize) {
+    wdk::println!(
+        "hv: partial VMX init failed stage={:?} cpu_index={}",
+        stage,
+        cpu_index
+    );
+}

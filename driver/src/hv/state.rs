@@ -6,12 +6,13 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use shared_contract::HV_FAILURE_NONE;
+use shared_contract::{HV_FAILURE_NONE, HV_START_FLAG_RUN_MINIMAL_GUEST};
+use wdk::println;
 use wdk_sys::{
-    KSPIN_LOCK, NTSTATUS, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
+    KSPIN_LOCK, NTSTATUS, PROCESSOR_NUMBER, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
     ntddk::{
-        KeAcquireSpinLockRaiseToDpc, KeInitializeSpinLock, KeQueryActiveProcessorCount,
-        KeReleaseSpinLock,
+        KeAcquireSpinLockRaiseToDpc, KeGetCurrentProcessorNumberEx, KeInitializeSpinLock,
+        KeQueryActiveProcessorCount, KeReleaseSpinLock,
     },
 };
 
@@ -38,6 +39,8 @@ pub struct HypervisorGlobals {
     pub lifecycle: HvLifecycle,
     /// 已启用 VMX 的逻辑处理器数（与 `contexts` 对齐）。
     pub contexts: Vec<PerCpuVmxContext>,
+    /// `IOCTL_HV_ARM_PAGE` 登记的 PFN（教学用，供 EPT violation 路径对照）。
+    pub monitored_pfns: Vec<u64>,
     /// EPT 恒等映射簇（按需创建）。
     pub ept: Option<EptBundle>,
     /// 卸载或 stop 时禁止新进入 VM-exit 处理路径的屏障（与 in-flight 配合）。
@@ -59,6 +62,7 @@ pub fn init() {
         lock,
         lifecycle: HvLifecycle::Stopped,
         contexts: Vec::new(),
+        monitored_pfns: Vec::new(),
         ept: None,
         drain: false,
         in_flight: AtomicU32::new(0),
@@ -81,7 +85,7 @@ pub fn in_flight_leave() {
 }
 
 /// 启动 VMX（分配 per-CPU 上下文并在全 CPU 上 `VMXON`/`VMPTRLD`）。
-pub unsafe fn try_start() -> NTSTATUS {
+pub unsafe fn try_start(start_flags: u32) -> NTSTATUS {
     init();
     let g = globals();
     if g.lifecycle != HvLifecycle::Stopped {
@@ -89,6 +93,10 @@ pub unsafe fn try_start() -> NTSTATUS {
     }
     let p = probe_processor();
     if p.failure_reason != HV_FAILURE_NONE {
+        println!(
+            "hv: processor probe failed failure_reason={:#x} (see `HvCapabilities`)",
+            p.failure_reason
+        );
         return STATUS_UNSUCCESSFUL;
     }
     let n = unsafe { KeQueryActiveProcessorCount(core::ptr::null_mut()) } as usize;
@@ -98,6 +106,7 @@ pub unsafe fn try_start() -> NTSTATUS {
     g.lifecycle = HvLifecycle::Starting;
     let st = unsafe { allocate_all_contexts(g, n) };
     if !wdk::nt_success(st) {
+        println!("hv: allocate_all_contexts failed status={:#x}", st);
         g.lifecycle = HvLifecycle::Stopped;
         return st;
     }
@@ -109,6 +118,19 @@ pub unsafe fn try_start() -> NTSTATUS {
         return st;
     }
     g.lifecycle = HvLifecycle::VmxEnabledPerCpu;
+
+    if (start_flags & HV_START_FLAG_RUN_MINIMAL_GUEST) != 0 {
+        let mut pn = PROCESSOR_NUMBER {
+            Group: 0,
+            Number: 0,
+            Reserved: 0,
+        };
+        let idx = unsafe { KeGetCurrentProcessorNumberEx(&raw mut pn) } as usize;
+        if idx < g.contexts.len() {
+            let _ = unsafe { crate::hv::vmx_launch::run_minimal_guest_on_current_cpu(g, idx) };
+        }
+    }
+
     STATUS_SUCCESS
 }
 
@@ -119,6 +141,8 @@ pub unsafe fn try_stop() -> NTSTATUS {
     if g.lifecycle == HvLifecycle::Stopped && g.contexts.is_empty() {
         return STATUS_SUCCESS;
     }
+    crate::hv::stealth_session::drain_on_stop();
+    g.monitored_pfns.clear();
     unsafe { rollback_partial_enable(g) };
     unsafe { free_all_contexts(g) };
     if let Some(mut e) = g.ept.take() {
@@ -143,6 +167,8 @@ pub fn shutdown() {
         core::hint::spin_loop();
     }
 
+    crate::hv::stealth_session::drain_on_stop();
+    g.monitored_pfns.clear();
     unsafe { rollback_partial_enable(g) };
     unsafe { free_all_contexts(g) };
     if let Some(mut e) = g.ept.take() {

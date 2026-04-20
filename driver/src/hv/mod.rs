@@ -8,15 +8,19 @@
 
 pub mod caps;
 pub mod ept;
+pub mod guest_image;
 pub mod hypercall;
 pub mod monitored;
 pub mod per_cpu;
 pub mod smp;
 pub mod state;
+pub mod stealth_session;
 pub mod trace;
+pub mod va_to_gpa;
 pub mod vmcs;
 pub mod vmexit;
 pub mod vmx;
+pub mod vmx_launch;
 pub mod whitelist;
 
 /// 当前在线逻辑处理器数（用于 `HvStartOutput`）。
