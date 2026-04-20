@@ -4,7 +4,7 @@ use shared_contract::HvArmPageInput;
 use wdk_sys::{STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 
 use crate::hv::ept;
-use crate::hv::state::HypervisorGlobals;
+use crate::hv::state::{HvLifecycle, HypervisorGlobals};
 
 /// 注册并应用 EPT 权限（恒等窗口内 `host_pfn < 512`）。
 pub unsafe fn arm_page(g: &mut HypervisorGlobals, inp: &HvArmPageInput) -> wdk_sys::NTSTATUS {
@@ -27,6 +27,10 @@ pub unsafe fn arm_page(g: &mut HypervisorGlobals, inp: &HvArmPageInput) -> wdk_s
         Ok(()) => {
             if !g.monitored_pfns.contains(&inp.host_pfn) {
                 g.monitored_pfns.push(inp.host_pfn);
+            }
+            // 规格：`VmxEnabledPerCpu` → 首次成功 `ARM`（EPT 监控生效）→ `MonitoringActive`。
+            if g.lifecycle == HvLifecycle::VmxEnabledPerCpu {
+                g.lifecycle = HvLifecycle::MonitoringActive;
             }
             STATUS_SUCCESS
         }

@@ -7,7 +7,7 @@
 #![no_std]
 
 /// Logical contract version (bump when IOCTL shapes change).
-pub const CONTRACT_VERSION: &str = "0.3.1";
+pub const CONTRACT_VERSION: &str = "0.4.2";
 
 pub const FILE_DEVICE_UNKNOWN: u32 = 0x0000_0022;
 pub const FILE_ANY_ACCESS: u32 = 0;
@@ -74,6 +74,10 @@ pub const IOCTL_HV_READ_PROCESS_MEMORY: u32 =
 pub const IOCTL_HV_WRITE_PROCESS_MEMORY: u32 =
     ctl_code(FILE_DEVICE_UNKNOWN, 0x90C, METHOD_BUFFERED, FILE_ANY_ACCESS);
 
+/// PID → `DirectoryTableBase`（内核读 `EPROCESS`；供用户态填 `translate-va` / 无痕读写的 `dtb`）。
+pub const IOCTL_HV_QUERY_PROCESS_DTB: u32 =
+    ctl_code(FILE_DEVICE_UNKNOWN, 0x90D, METHOD_BUFFERED, FILE_ANY_ACCESS);
+
 // --- Capability feature bits (`HvCapabilities::feature_bits`) ---
 
 pub const HV_FEATURE_VMX: u32 = 1 << 0;
@@ -98,6 +102,12 @@ pub const HV_TRANSLATE_INVALID_PROCESS: u32 = 1;
 pub const HV_TRANSLATE_INVALID_VA: u32 = 2;
 pub const HV_TRANSLATE_WALK_FAILED: u32 = 3;
 pub const HV_TRANSLATE_NOT_SUPPORTED: u32 = 4;
+/// 未 `IOCTL_HV_START`：VA→GPA 页表遍历依赖 EPT 恒等登记，与无痕读/写一致。
+pub const HV_TRANSLATE_HV_INACTIVE: u32 = 5;
+/// `directory_table_base` 无效（全 0 或低 12 位无法形成 CR3 页基址）。
+pub const HV_TRANSLATE_INVALID_CR3: u32 = 6;
+/// 未调用页表翻译（如无痕 IOCTL 输入长度非法）；勿与 `HV_TRANSLATE_OK`（0）混淆。
+pub const HV_TRANSLATE_SKIPPED: u32 = 0xFFFF_FFFB;
 
 /// `HvTranslateVaOutput.page_kind` / `HvProcessMemoryIoctlOutput` 辅助常量。
 pub const HV_PAGE_KIND_4K: u32 = 0;
@@ -115,6 +125,32 @@ pub const HV_PROCESS_MEM_NOT_IMPLEMENTED: u32 = 0xFFFF_0001;
 pub const HV_PROCESS_MEM_OK: u32 = 0;
 pub const HV_PROCESS_MEM_TRANSLATE_FAILED: u32 = 0xFFFF_0002;
 pub const HV_PROCESS_MEM_MAP_FAILED: u32 = 0xFFFF_0003;
+/// 未先 `IOCTL_HV_START`（VMX 未就绪）时拒绝无痕读/写。
+pub const HV_PROCESS_MEM_HV_INACTIVE: u32 = 0xFFFF_0004;
+
+/// `IOCTL_HV_QUERY_PROCESS_DTB` 状态（`HvQueryProcessDtbOutput.status_code`）。
+pub const HV_QUERY_DTB_OK: u32 = 0;
+pub const HV_QUERY_DTB_INVALID_PROCESS: u32 = 1;
+
+/// IOCTL_HV_QUERY_PROCESS_DTB 输入。
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HvQueryProcessDtbInput {
+    pub struct_size: u32,
+    pub flags: u32,
+    pub process_id: u64,
+}
+
+/// IOCTL_HV_QUERY_PROCESS_DTB 输出。
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HvQueryProcessDtbOutput {
+    pub struct_size: u32,
+    pub status_code: u32,
+    /// 与 WinDbg `!process` 的 DirBase 同语义（`EPROCESS.DirectoryTableBase`）。
+    pub directory_table_base: u64,
+    pub reserved: u64,
+}
 
 /// IOCTL_HV_QUERY_CAPS output (METHOD_BUFFERED).
 #[repr(C)]
@@ -236,6 +272,9 @@ pub struct HvInvokeHypercallOutput {
 }
 
 /// IOCTL_HV_TRANSLATE_VA 输入（METHOD_BUFFERED）。
+///
+/// VM root 路径：**仅**使用 `directory_table_base`（`EPROCESS.DirectoryTableBase` / CR3 页物理基，与内核一致时低 12 位可非零，驱动会掩掉）。
+/// `process_id` 保留字段，驱动不解析。
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct HvTranslateVaInput {
@@ -243,6 +282,7 @@ pub struct HvTranslateVaInput {
     pub flags: u32,
     pub process_id: u64,
     pub virtual_address: u64,
+    pub directory_table_base: u64,
 }
 
 /// IOCTL_HV_TRANSLATE_VA 输出。
@@ -258,6 +298,8 @@ pub struct HvTranslateVaOutput {
 }
 
 /// IOCTL_HV_READ_PROCESS_MEMORY / IOCTL_HV_WRITE_PROCESS_MEMORY 共享输入前缀。
+///
+/// 与 `HvTranslateVaInput` 相同：由调用方提供 **`directory_table_base`**，驱动不在此 IOCTL 内 `PsLookupProcess` / `KeStackAttachProcess`。
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct HvProcessMemoryIoctlInput {
@@ -266,6 +308,7 @@ pub struct HvProcessMemoryIoctlInput {
     pub process_id: u64,
     pub virtual_address: u64,
     pub length: u64,
+    pub directory_table_base: u64,
 }
 
 /// 输出固定头；**变长数据**紧随其后（从 `core::mem::size_of::<HvProcessMemoryIoctlOutput>()` 起）。
@@ -275,4 +318,7 @@ pub struct HvProcessMemoryIoctlOutput {
     pub struct_size: u32,
     pub status_code: u32,
     pub bytes_completed: u64,
+    /// 最近一次 `translate_gva_to_gpa` 的 **`HV_TRANSLATE_*`**；未调用翻译时为 **`HV_TRANSLATE_SKIPPED`**。
+    pub translate_status_code: u32,
+    pub reserved: u32,
 }

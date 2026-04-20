@@ -28,13 +28,14 @@ static GLOBAL_ALLOCATOR: WdkAllocator = WdkAllocator;
 use shared_contract::{
     AccessEventRecord, ECHO_MAX_LEN, HvArmPageInput, HvCapabilities, HvDisarmPageInput,
     HvInvokeHypercallInput, HvInvokeHypercallOutput, HvProcessMemoryIoctlInput,
-    HvProcessMemoryIoctlOutput, HvSetWhitelistInput, HvStartInput, HvStartOutput, HvStopOutput,
-    HvTraceHeader, HvTranslateVaInput, HvTranslateVaOutput, IOCTL_ECHO, IOCTL_HV_ARM_PAGE,
+    HvProcessMemoryIoctlOutput, HvQueryProcessDtbInput, HvQueryProcessDtbOutput,
+    HvSetWhitelistInput, HvStartInput, HvStartOutput, HvStopOutput, HvTraceHeader,
+    HvTranslateVaInput, HvTranslateVaOutput, IOCTL_ECHO, IOCTL_HV_ARM_PAGE,
     IOCTL_HV_DISARM_PAGE, IOCTL_HV_GET_TRACE, IOCTL_HV_INVOKE_HYPERCALL, IOCTL_HV_QUERY_CAPS,
-    IOCTL_HV_READ_PROCESS_MEMORY, IOCTL_HV_SET_WHITELIST, IOCTL_HV_START, IOCTL_HV_STOP,
-    IOCTL_HV_TRANSLATE_VA, IOCTL_HV_WRITE_PROCESS_MEMORY, HV_MAX_PROCESS_MEMORY_BYTES,
-    HV_PROCESS_MEM_FLAG_READ, HV_PROCESS_MEM_FLAG_WRITE, HV_PROCESS_MEM_OK,
-    IOCTL_PING, PING_RESPONSE_U32,
+    IOCTL_HV_QUERY_PROCESS_DTB, IOCTL_HV_READ_PROCESS_MEMORY, IOCTL_HV_SET_WHITELIST,
+    IOCTL_HV_START, IOCTL_HV_STOP, IOCTL_HV_TRANSLATE_VA, IOCTL_HV_WRITE_PROCESS_MEMORY,
+    HV_MAX_PROCESS_MEMORY_BYTES, HV_PROCESS_MEM_FLAG_READ, HV_PROCESS_MEM_FLAG_WRITE,
+    HV_QUERY_DTB_OK, IOCTL_PING, PING_RESPONSE_U32,
 };
 
 const IRP_MJ_CREATE_INDEX: usize = 0x00;
@@ -169,7 +170,12 @@ unsafe extern "C" fn dispatch_device_control(
                 return unsafe { complete_request(irp, STATUS_INVALID_PARAMETER, 0) };
             }
             let inp = unsafe { system_buffer.cast::<HvStartInput>().read_unaligned() };
+            println!(
+                "hv: IOCTL_HV_START struct_size={} flags={:#x}",
+                inp.struct_size, inp.flags
+            );
             let st = unsafe { crate::hv::state::try_start(inp.flags) };
+            println!("hv: IOCTL_HV_START complete NTSTATUS={:#x}", st as u32);
             let out = HvStartOutput {
                 struct_size: size_of::<HvStartOutput>() as u32,
                 status_code: st as u32,
@@ -188,7 +194,9 @@ unsafe extern "C" fn dispatch_device_control(
             if system_buffer.is_null() {
                 return unsafe { complete_request(irp, STATUS_INVALID_PARAMETER, 0) };
             }
+            println!("hv: IOCTL_HV_STOP");
             let st = unsafe { crate::hv::state::try_stop() };
+            println!("hv: IOCTL_HV_STOP complete NTSTATUS={:#x}", st as u32);
             let out = HvStopOutput {
                 struct_size: size_of::<HvStopOutput>() as u32,
                 status_code: st as u32,
@@ -273,6 +281,35 @@ unsafe extern "C" fn dispatch_device_control(
             }
             unsafe { complete_request(irp, STATUS_SUCCESS, 0) }
         }
+        IOCTL_HV_QUERY_PROCESS_DTB => {
+            if input_len < size_of::<HvQueryProcessDtbInput>() {
+                return unsafe { complete_request(irp, STATUS_INVALID_PARAMETER, 0) };
+            }
+            if output_len < size_of::<HvQueryProcessDtbOutput>() {
+                return unsafe { complete_request(irp, STATUS_BUFFER_TOO_SMALL, 0) };
+            }
+            if system_buffer.is_null() {
+                return unsafe { complete_request(irp, STATUS_INVALID_PARAMETER, 0) };
+            }
+            let inp = unsafe { system_buffer.cast::<HvQueryProcessDtbInput>().read_unaligned() };
+            if inp.struct_size < size_of::<HvQueryProcessDtbInput>() as u32 {
+                return unsafe { complete_request(irp, STATUS_INVALID_PARAMETER, 0) };
+            }
+            let out = unsafe {
+                crate::hv::process_dtb::query_process_directory_table_base(inp.process_id)
+            };
+            unsafe {
+                system_buffer
+                    .cast::<HvQueryProcessDtbOutput>()
+                    .write_unaligned(out);
+            }
+            let st = if out.status_code == HV_QUERY_DTB_OK {
+                STATUS_SUCCESS
+            } else {
+                STATUS_UNSUCCESSFUL
+            };
+            unsafe { complete_request(irp, st, size_of::<HvQueryProcessDtbOutput>()) }
+        }
         IOCTL_HV_TRANSLATE_VA => {
             if input_len < size_of::<HvTranslateVaInput>() {
                 return unsafe { complete_request(irp, STATUS_INVALID_PARAMETER, 0) };
@@ -288,7 +325,10 @@ unsafe extern "C" fn dispatch_device_control(
                 return unsafe { complete_request(irp, STATUS_INVALID_PARAMETER, 0) };
             }
             let out = unsafe {
-                crate::hv::va_to_gpa::translate_user_va_to_gpa(inp.process_id, inp.virtual_address)
+                crate::hv::va_to_gpa::translate_gva_to_gpa(
+                    inp.directory_table_base,
+                    inp.virtual_address,
+                )
             };
             unsafe {
                 system_buffer.cast::<HvTranslateVaOutput>().write_unaligned(out);
@@ -336,15 +376,11 @@ unsafe extern "C" fn dispatch_device_control(
                     .cast::<HvProcessMemoryIoctlOutput>()
                     .write_unaligned(out);
             }
-            let st = if out.status_code == HV_PROCESS_MEM_OK {
-                STATUS_SUCCESS
-            } else {
-                STATUS_UNSUCCESSFUL
-            };
+            // 业务错误放在 `HvProcessMemoryIoctlOutput.status_code`，IRP 仍成功以便用户态读缓冲。
             unsafe {
                 complete_request(
                     irp,
-                    st,
+                    STATUS_SUCCESS,
                     header_sz + out.bytes_completed as usize,
                 )
             }
@@ -386,15 +422,10 @@ unsafe extern "C" fn dispatch_device_control(
                     .cast::<HvProcessMemoryIoctlOutput>()
                     .write_unaligned(out);
             }
-            let st = if out.status_code == HV_PROCESS_MEM_OK {
-                STATUS_SUCCESS
-            } else {
-                STATUS_UNSUCCESSFUL
-            };
             unsafe {
                 complete_request(
                     irp,
-                    st,
+                    STATUS_SUCCESS,
                     size_of::<HvProcessMemoryIoctlOutput>(),
                 )
             }
@@ -432,6 +463,7 @@ unsafe extern "C" fn dispatch_device_control(
 }
 
 extern "C" fn driver_unload(driver: *mut DRIVER_OBJECT) {
+    println!("hv: DriverUnload -> state::shutdown()");
     crate::hv::state::shutdown();
 
     let mut symlink_buf = [0u16; 96];

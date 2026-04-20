@@ -12,6 +12,7 @@ pub mod guest_image;
 pub mod hypercall;
 pub mod monitored;
 pub mod per_cpu;
+pub mod process_dtb;
 pub mod smp;
 pub mod state;
 pub mod stealth_session;

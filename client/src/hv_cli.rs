@@ -5,16 +5,59 @@ use std::ffi::c_void;
 use anyhow::Context;
 use shared_contract::{
     AccessEventRecord, HV_MAX_PROCESS_MEMORY_BYTES, HV_MAX_WHITELIST_RANGES, HV_PROCESS_MEM_FLAG_READ,
-    HV_PROCESS_MEM_FLAG_WRITE, HvArmPageInput, HvCapabilities, HvDisarmPageInput,
+    HV_PROCESS_MEM_FLAG_WRITE, HV_PROCESS_MEM_HV_INACTIVE, HV_PROCESS_MEM_MAP_FAILED, HV_PROCESS_MEM_OK,
+    HV_PROCESS_MEM_TRANSLATE_FAILED, HV_QUERY_DTB_OK, HV_TRANSLATE_HV_INACTIVE, HV_TRANSLATE_INVALID_CR3,
+    HV_TRANSLATE_INVALID_PROCESS, HV_TRANSLATE_INVALID_VA, HV_TRANSLATE_NOT_SUPPORTED, HV_TRANSLATE_OK,
+    HV_TRANSLATE_SKIPPED, HV_TRANSLATE_WALK_FAILED,
+    HvArmPageInput, HvCapabilities, HvDisarmPageInput,
     HvInvokeHypercallInput, HvInvokeHypercallOutput, HvProcessMemoryIoctlInput,
-    HvProcessMemoryIoctlOutput, HvSetWhitelistInput, HvStartInput, HvStartOutput, HvStopOutput,
-    HvTraceHeader, HvTranslateVaInput, HvTranslateVaOutput, HvWhitelistRange, IOCTL_HV_ARM_PAGE,
-    IOCTL_HV_DISARM_PAGE, IOCTL_HV_GET_TRACE, IOCTL_HV_INVOKE_HYPERCALL, IOCTL_HV_QUERY_CAPS,
+    HvProcessMemoryIoctlOutput, HvQueryProcessDtbInput, HvQueryProcessDtbOutput, HvSetWhitelistInput,
+    HvStartInput, HvStartOutput, HvStopOutput, HvTraceHeader, HvTranslateVaInput,
+    HvTranslateVaOutput, HvWhitelistRange, IOCTL_HV_ARM_PAGE, IOCTL_HV_DISARM_PAGE,
+    IOCTL_HV_GET_TRACE, IOCTL_HV_INVOKE_HYPERCALL, IOCTL_HV_QUERY_CAPS, IOCTL_HV_QUERY_PROCESS_DTB,
     IOCTL_HV_READ_PROCESS_MEMORY, IOCTL_HV_SET_WHITELIST, IOCTL_HV_START, IOCTL_HV_STOP,
     IOCTL_HV_TRANSLATE_VA, IOCTL_HV_WRITE_PROCESS_MEMORY,
 };
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::IO::DeviceIoControl;
+
+/// 接受十进制或 `0x` / `0X` 十六进制（与其它调试 CLI 一致）。
+fn hex_fmt(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn hv_translate_status_name(code: u32) -> &'static str {
+    match code {
+        HV_TRANSLATE_OK => "HV_TRANSLATE_OK",
+        HV_TRANSLATE_INVALID_PROCESS => "HV_TRANSLATE_INVALID_PROCESS",
+        HV_TRANSLATE_INVALID_VA => "HV_TRANSLATE_INVALID_VA",
+        HV_TRANSLATE_WALK_FAILED => "HV_TRANSLATE_WALK_FAILED",
+        HV_TRANSLATE_NOT_SUPPORTED => "HV_TRANSLATE_NOT_SUPPORTED",
+        HV_TRANSLATE_HV_INACTIVE => "HV_TRANSLATE_HV_INACTIVE",
+        HV_TRANSLATE_INVALID_CR3 => "HV_TRANSLATE_INVALID_CR3",
+        HV_TRANSLATE_SKIPPED => "HV_TRANSLATE_SKIPPED",
+        _ => "HV_TRANSLATE_未知",
+    }
+}
+
+fn parse_u64_hex_or_dec(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Err("empty integer".into());
+    }
+    if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        if rest.is_empty() {
+            return Err("expected hex digits after 0x".into());
+        }
+        u64::from_str_radix(rest, 16).map_err(|e| e.to_string())
+    } else {
+        s.parse::<u64>().map_err(|e| e.to_string())
+    }
+}
 
 #[derive(clap::Subcommand)]
 pub enum HvCommands {
@@ -58,29 +101,34 @@ pub enum HvCommands {
         #[arg(long, default_value = "0")]
         cookie: u64,
     },
-    /// IOCTL_HV_TRANSLATE_VA（002：PID + 用户 VA → GPA）
-    TranslateVa {
+    /// IOCTL_HV_QUERY_PROCESS_DTB：PID → DirectoryTableBase（可再用于 `--dtb`）
+    QueryProcessDtb {
         #[arg(long)]
         pid: u64,
-        #[arg(long)]
+    },
+    /// IOCTL_HV_TRANSLATE_VA（002：需先 `hv start`；`dtb`=DirectoryTableBase/CR3，不经 PsLookup/Attach）
+    TranslateVa {
+        #[arg(long, value_parser = parse_u64_hex_or_dec, help = "DirectoryTableBase (CR3)，支持 0x 前缀")]
+        dtb: u64,
+        #[arg(long, value_parser = parse_u64_hex_or_dec)]
         va: u64,
     },
-    /// IOCTL_HV_READ_PROCESS_MEMORY（002：当前为占位，返回 `STATUS_NOT_IMPLEMENTED`）
+    /// IOCTL_HV_READ_PROCESS_MEMORY（002：需 `dtb` + `hv start`）
     ReadProcessMemory {
-        #[arg(long)]
-        pid: u64,
-        #[arg(long)]
+        #[arg(long, value_parser = parse_u64_hex_or_dec)]
+        dtb: u64,
+        #[arg(long, value_parser = parse_u64_hex_or_dec)]
         va: u64,
-        #[arg(long, default_value = "64")]
+        #[arg(long, default_value = "64", value_parser = parse_u64_hex_or_dec)]
         length: u64,
     },
-    /// IOCTL_HV_WRITE_PROCESS_MEMORY（002：占位）
+    /// IOCTL_HV_WRITE_PROCESS_MEMORY（002：需 `dtb` + `hv start`）
     WriteProcessMemory {
-        #[arg(long)]
-        pid: u64,
-        #[arg(long)]
+        #[arg(long, value_parser = parse_u64_hex_or_dec)]
+        dtb: u64,
+        #[arg(long, value_parser = parse_u64_hex_or_dec)]
         va: u64,
-        #[arg(long, default_value = "64")]
+        #[arg(long, default_value = "64", value_parser = parse_u64_hex_or_dec)]
         length: u64,
     },
 }
@@ -360,12 +408,58 @@ pub fn run_hv(h: &HANDLE, cmd: HvCommands) -> anyhow::Result<()> {
                 out.status_code, out.bytes_processed
             );
         }
-        HvCommands::TranslateVa { pid, va } => {
+        HvCommands::QueryProcessDtb { pid } => {
+            let inp = HvQueryProcessDtbInput {
+                struct_size: std::mem::size_of::<HvQueryProcessDtbInput>() as u32,
+                flags: 0,
+                process_id: pid,
+            };
+            let mut buffer = vec![
+                0u8;
+                std::mem::size_of::<HvQueryProcessDtbInput>()
+                    .max(std::mem::size_of::<HvQueryProcessDtbOutput>())
+            ];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (&raw const inp).cast::<u8>(),
+                    buffer.as_mut_ptr(),
+                    std::mem::size_of::<HvQueryProcessDtbInput>(),
+                );
+            }
+            let mut ret = 0u32;
+            unsafe {
+                DeviceIoControl(
+                    *h,
+                    IOCTL_HV_QUERY_PROCESS_DTB,
+                    Some(buffer.as_ptr().cast::<c_void>()),
+                    std::mem::size_of::<HvQueryProcessDtbInput>() as u32,
+                    Some(buffer.as_mut_ptr().cast::<c_void>()),
+                    std::mem::size_of::<HvQueryProcessDtbOutput>() as u32,
+                    Some(std::ptr::from_mut(&mut ret)),
+                    None,
+                )
+                .context("IOCTL_HV_QUERY_PROCESS_DTB")?;
+            }
+            let out: HvQueryProcessDtbOutput =
+                unsafe { std::ptr::read_unaligned(buffer.as_ptr().cast()) };
+            println!(
+                "query-process-dtb: status_code={} directory_table_base={:#x}",
+                out.status_code, out.directory_table_base
+            );
+            if out.status_code == HV_QUERY_DTB_OK {
+                println!(
+                    "  hint: hv translate-va --dtb {:#x} --va <gva>",
+                    out.directory_table_base
+                );
+            }
+        }
+        HvCommands::TranslateVa { dtb, va } => {
             let inp = HvTranslateVaInput {
                 struct_size: std::mem::size_of::<HvTranslateVaInput>() as u32,
                 flags: 0,
-                process_id: pid,
+                process_id: 0,
                 virtual_address: va,
+                directory_table_base: dtb,
             };
             let mut buffer = vec![
                 0u8;
@@ -400,16 +494,17 @@ pub fn run_hv(h: &HANDLE, cmd: HvCommands) -> anyhow::Result<()> {
                 out.status_code, out.gpa_page, out.offset_in_page, out.page_kind
             );
         }
-        HvCommands::ReadProcessMemory { pid, va, length } => {
+        HvCommands::ReadProcessMemory { dtb, va, length } => {
             if length == 0 || length > HV_MAX_PROCESS_MEMORY_BYTES as u64 {
                 anyhow::bail!("length must be 1..={HV_MAX_PROCESS_MEMORY_BYTES}");
             }
             let inp = HvProcessMemoryIoctlInput {
                 struct_size: std::mem::size_of::<HvProcessMemoryIoctlInput>() as u32,
                 flags: HV_PROCESS_MEM_FLAG_READ,
-                process_id: pid,
+                process_id: 0,
                 virtual_address: va,
                 length,
+                directory_table_base: dtb,
             };
             let out_sz = std::mem::size_of::<HvProcessMemoryIoctlOutput>() + length as usize;
             let mut buffer = vec![0u8; std::mem::size_of::<HvProcessMemoryIoctlInput>().max(out_sz)];
@@ -438,25 +533,64 @@ pub fn run_hv(h: &HANDLE, cmd: HvCommands) -> anyhow::Result<()> {
                     let out: HvProcessMemoryIoctlOutput =
                         unsafe { std::ptr::read_unaligned(buffer.as_ptr().cast()) };
                     println!(
-                        "read-process-memory: ioctl_status ok, out_status={} bytes_completed={}",
-                        out.status_code, out.bytes_completed
+                        "read-process-memory: out_status={:#x} bytes_completed={} translate_detail={:#x} ({})",
+                        out.status_code,
+                        out.bytes_completed,
+                        out.translate_status_code,
+                        hv_translate_status_name(out.translate_status_code),
                     );
+                    if out.status_code == HV_PROCESS_MEM_HV_INACTIVE
+                        || out.translate_status_code == HV_TRANSLATE_HV_INACTIVE
+                    {
+                        println!(
+                            "  提示: 须先执行 `hv start`（VMX / EPT 未就绪，见 HV_TRANSLATE_HV_INACTIVE）。"
+                        );
+                    } else if out.status_code == HV_PROCESS_MEM_TRANSLATE_FAILED {
+                        if out.translate_status_code == HV_TRANSLATE_WALK_FAILED {
+                            println!(
+                                "  提示: 页表遍历失败——该 VA 在此 dtb 下可能未映射、已换出，或 KPTI 下需 UserDirectoryTableBase；可用 `hv translate-va` 同参确认。"
+                            );
+                        } else if out.translate_status_code == HV_TRANSLATE_INVALID_CR3 {
+                            println!("  提示: dtb 掩码后为 0 或无效。");
+                        } else if out.translate_status_code == HV_TRANSLATE_INVALID_VA {
+                            println!("  提示: 虚拟地址为 0。");
+                        } else {
+                            println!(
+                                "  提示: 见 translate_detail（HV_TRANSLATE_*）；并确认已 `hv start`。"
+                            );
+                        }
+                    } else if out.status_code == HV_PROCESS_MEM_MAP_FAILED {
+                        println!(
+                            "  提示: 翻译成功但 EPT 登记或 MmMapIoSpace 失败（translate_detail 应为 OK）。"
+                        );
+                    } else if out.status_code != HV_PROCESS_MEM_OK {
+                        println!("  提示: 见 out_status / translate_detail。");
+                    } else {
+                        let payload_off = std::mem::size_of::<HvProcessMemoryIoctlOutput>();
+                        let n = out.bytes_completed as usize;
+                        if n > 0 && payload_off.saturating_add(n) <= buffer.len() {
+                            let payload = &buffer[payload_off..payload_off + n];
+                            println!("  payload (hex): {}", hex_fmt(payload));
+                        }
+                    }
                 }
                 Err(e) => {
-                    println!("read-process-memory: {e:?} (expected until EPT 闭环实现)");
+                    println!("read-process-memory: DeviceIoControl 失败: {e:?}");
+                    println!("  提示: 若缓冲区过小或驱动未加载会如此；业务错误应见 out_status（需驱动返回成功 IRP）。");
                 }
             }
         }
-        HvCommands::WriteProcessMemory { pid, va, length } => {
+        HvCommands::WriteProcessMemory { dtb, va, length } => {
             if length == 0 || length > HV_MAX_PROCESS_MEMORY_BYTES as u64 {
                 anyhow::bail!("length must be 1..={HV_MAX_PROCESS_MEMORY_BYTES}");
             }
             let inp = HvProcessMemoryIoctlInput {
                 struct_size: std::mem::size_of::<HvProcessMemoryIoctlInput>() as u32,
                 flags: HV_PROCESS_MEM_FLAG_WRITE,
-                process_id: pid,
+                process_id: 0,
                 virtual_address: va,
                 length,
+                directory_table_base: dtb,
             };
             let mut buffer = vec![0u8; std::mem::size_of::<HvProcessMemoryIoctlInput>()];
             unsafe {
@@ -484,11 +618,21 @@ pub fn run_hv(h: &HANDLE, cmd: HvCommands) -> anyhow::Result<()> {
                     let out: HvProcessMemoryIoctlOutput =
                         unsafe { std::ptr::read_unaligned(buffer.as_ptr().cast()) };
                     println!(
-                        "write-process-memory: out_status={} bytes_completed={}",
-                        out.status_code, out.bytes_completed
+                        "write-process-memory: out_status={:#x} bytes_completed={} translate_detail={:#x} ({})",
+                        out.status_code,
+                        out.bytes_completed,
+                        out.translate_status_code,
+                        hv_translate_status_name(out.translate_status_code),
                     );
+                    if out.status_code == HV_PROCESS_MEM_HV_INACTIVE
+                        || out.translate_status_code == HV_TRANSLATE_HV_INACTIVE
+                    {
+                        println!("  提示: 须先执行 `hv start`。");
+                    } else if out.status_code == HV_PROCESS_MEM_TRANSLATE_FAILED {
+                        println!("  提示: 翻译失败，同 read-process-memory 的 translate_detail 说明。");
+                    }
                 }
-                Err(e) => println!("write-process-memory: {e:?} (占位)"),
+                Err(e) => println!("write-process-memory: DeviceIoControl 失败: {e:?}"),
             }
         }
     }

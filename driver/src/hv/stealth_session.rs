@@ -1,18 +1,45 @@
 //! 无痕内存 IOCTL 会话状态机（教学名 `StealthMemorySession`）。
 //!
-//! 闭环组合：VA→GPA（`va_to_gpa`）→ 恒等 GPA 视作 HPA 映射读/写（`MmMapIoSpace`）；EPT/MTF 路径在 `vmexit`/`monitored` 中扩展。
+//! 闭环：**`IOCTL_HV_START` 后** VA→GPA（`va_to_gpa`）→ 在 **EPT 中登记恒等 GPA=HPA 叶**（`ept::ensure_identity_pfn_rwx`）→ 根侧 `MmMapIoSpace` 按 HPA 搬运。
+//! 根模式访问不走 EPT violation；EPT 与 `IOCTL_HV_ARM_PAGE` 共用同一簇，满足「先虚拟化页表、再物理读」的教学契约。完整 guest fault→MTF 见 `vmexit`。
 
 use shared_contract::{
-    HV_TRANSLATE_OK, HV_PROCESS_MEM_MAP_FAILED, HV_PROCESS_MEM_OK, HV_PROCESS_MEM_TRANSLATE_FAILED,
-    HvProcessMemoryIoctlInput, HvProcessMemoryIoctlOutput, HvTranslateVaOutput,
+    HV_PROCESS_MEM_HV_INACTIVE, HV_PROCESS_MEM_MAP_FAILED, HV_PROCESS_MEM_OK,
+    HV_PROCESS_MEM_TRANSLATE_FAILED, HV_TRANSLATE_HV_INACTIVE, HV_TRANSLATE_OK,
+    HV_TRANSLATE_SKIPPED, HvProcessMemoryIoctlInput, HvProcessMemoryIoctlOutput,
+    HvTranslateVaOutput,
 };
-use wdk_sys::{PHYSICAL_ADDRESS, SIZE_T};
 use wdk_sys::ntddk::{MmMapIoSpace, MmUnmapIoSpace};
+use wdk_sys::{PHYSICAL_ADDRESS, SIZE_T};
 
+use crate::hv::state::hv_ensure_ept_identity_pfn;
 use crate::hv::va_to_gpa;
 
 const PAGE_SIZE: u64 = 4096;
 const PAGE_MASK: u64 = !(PAGE_SIZE - 1);
+
+#[inline]
+fn proc_mem_out(
+    status_code: u32,
+    bytes_completed: u64,
+    translate_status_code: u32,
+) -> HvProcessMemoryIoctlOutput {
+    HvProcessMemoryIoctlOutput {
+        struct_size: core::mem::size_of::<HvProcessMemoryIoctlOutput>() as u32,
+        status_code,
+        bytes_completed,
+        translate_status_code,
+        reserved: 0,
+    }
+}
+
+fn process_mem_status_from_translate(tr_status: u32) -> u32 {
+    if tr_status == HV_TRANSLATE_HV_INACTIVE {
+        HV_PROCESS_MEM_HV_INACTIVE
+    } else {
+        HV_PROCESS_MEM_TRANSLATE_FAILED
+    }
+}
 
 unsafe fn map_phys_page(pa: u64) -> Option<*mut u8> {
     let aligned = pa & PAGE_MASK;
@@ -74,34 +101,30 @@ pub unsafe fn read_process_memory_into(
     out_payload: &mut [u8],
 ) -> HvProcessMemoryIoctlOutput {
     if inp.length == 0 || inp.length > out_payload.len() as u64 {
-        return HvProcessMemoryIoctlOutput {
-            struct_size: core::mem::size_of::<HvProcessMemoryIoctlOutput>() as u32,
-            status_code: HV_PROCESS_MEM_TRANSLATE_FAILED,
-            bytes_completed: 0,
-        };
+        return proc_mem_out(HV_PROCESS_MEM_TRANSLATE_FAILED, 0, HV_TRANSLATE_SKIPPED);
     }
     let tr: HvTranslateVaOutput = unsafe {
-        va_to_gpa::translate_user_va_to_gpa(inp.process_id, inp.virtual_address)
+        va_to_gpa::translate_gva_to_gpa(inp.directory_table_base, inp.virtual_address)
     };
     if tr.status_code != HV_TRANSLATE_OK {
-        return HvProcessMemoryIoctlOutput {
-            struct_size: core::mem::size_of::<HvProcessMemoryIoctlOutput>() as u32,
-            status_code: HV_PROCESS_MEM_TRANSLATE_FAILED,
-            bytes_completed: 0,
-        };
+        return proc_mem_out(
+            process_mem_status_from_translate(tr.status_code),
+            0,
+            tr.status_code,
+        );
     }
     let first_pa = tr.gpa_page + tr.offset_in_page as u64;
     let mut done: u64 = 0;
     while done < inp.length {
         let page_base = (first_pa + done) & PAGE_MASK;
+        let pfn = page_base >> 12;
+        if unsafe { hv_ensure_ept_identity_pfn(pfn).is_err() } {
+            return proc_mem_out(HV_PROCESS_MEM_MAP_FAILED, done, HV_TRANSLATE_OK);
+        }
         let off_in_page = ((first_pa + done) - page_base) as usize;
         let chunk = ((PAGE_SIZE as usize) - off_in_page).min((inp.length - done) as usize);
         let Some(m) = (unsafe { map_phys_page(page_base) }) else {
-            return HvProcessMemoryIoctlOutput {
-                struct_size: core::mem::size_of::<HvProcessMemoryIoctlOutput>() as u32,
-                status_code: HV_PROCESS_MEM_MAP_FAILED,
-                bytes_completed: done,
-            };
+            return proc_mem_out(HV_PROCESS_MEM_MAP_FAILED, done, HV_TRANSLATE_OK);
         };
         unsafe {
             core::ptr::copy_nonoverlapping(
@@ -113,11 +136,7 @@ pub unsafe fn read_process_memory_into(
         unsafe { unmap_phys(m) };
         done += chunk as u64;
     }
-    HvProcessMemoryIoctlOutput {
-        struct_size: core::mem::size_of::<HvProcessMemoryIoctlOutput>() as u32,
-        status_code: HV_PROCESS_MEM_OK,
-        bytes_completed: inp.length,
-    }
+    proc_mem_out(HV_PROCESS_MEM_OK, inp.length, HV_TRANSLATE_OK)
 }
 
 /// 教学路径：翻译后对物理页映射写入（输入缓冲在固定头之后）。
@@ -126,32 +145,28 @@ pub unsafe fn write_process_memory_from(
     in_payload: &[u8],
 ) -> HvProcessMemoryIoctlOutput {
     if inp.length == 0 || inp.length > in_payload.len() as u64 {
-        return HvProcessMemoryIoctlOutput {
-            struct_size: core::mem::size_of::<HvProcessMemoryIoctlOutput>() as u32,
-            status_code: HV_PROCESS_MEM_TRANSLATE_FAILED,
-            bytes_completed: 0,
-        };
+        return proc_mem_out(HV_PROCESS_MEM_TRANSLATE_FAILED, 0, HV_TRANSLATE_SKIPPED);
     }
-    let tr = unsafe { va_to_gpa::translate_user_va_to_gpa(inp.process_id, inp.virtual_address) };
+    let tr = unsafe { va_to_gpa::translate_gva_to_gpa(inp.directory_table_base, inp.virtual_address) };
     if tr.status_code != HV_TRANSLATE_OK {
-        return HvProcessMemoryIoctlOutput {
-            struct_size: core::mem::size_of::<HvProcessMemoryIoctlOutput>() as u32,
-            status_code: HV_PROCESS_MEM_TRANSLATE_FAILED,
-            bytes_completed: 0,
-        };
+        return proc_mem_out(
+            process_mem_status_from_translate(tr.status_code),
+            0,
+            tr.status_code,
+        );
     }
     let first_pa = tr.gpa_page + tr.offset_in_page as u64;
     let mut done: u64 = 0;
     while done < inp.length {
         let page_base = (first_pa + done) & PAGE_MASK;
+        let pfn = page_base >> 12;
+        if unsafe { hv_ensure_ept_identity_pfn(pfn).is_err() } {
+            return proc_mem_out(HV_PROCESS_MEM_MAP_FAILED, done, HV_TRANSLATE_OK);
+        }
         let off_in_page = ((first_pa + done) - page_base) as usize;
         let chunk = ((PAGE_SIZE as usize) - off_in_page).min((inp.length - done) as usize);
         let Some(m) = (unsafe { map_phys_page(page_base) }) else {
-            return HvProcessMemoryIoctlOutput {
-                struct_size: core::mem::size_of::<HvProcessMemoryIoctlOutput>() as u32,
-                status_code: HV_PROCESS_MEM_MAP_FAILED,
-                bytes_completed: done,
-            };
+            return proc_mem_out(HV_PROCESS_MEM_MAP_FAILED, done, HV_TRANSLATE_OK);
         };
         unsafe {
             core::ptr::copy_nonoverlapping(
@@ -163,11 +178,7 @@ pub unsafe fn write_process_memory_from(
         unsafe { unmap_phys(m) };
         done += chunk as u64;
     }
-    HvProcessMemoryIoctlOutput {
-        struct_size: core::mem::size_of::<HvProcessMemoryIoctlOutput>() as u32,
-        status_code: HV_PROCESS_MEM_OK,
-        bytes_completed: inp.length,
-    }
+    proc_mem_out(HV_PROCESS_MEM_OK, inp.length, HV_TRANSLATE_OK)
 }
 
 /// 组合会话：从 Idle 进入 Completed（单 IOCTL 快照）。

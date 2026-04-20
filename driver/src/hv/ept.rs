@@ -1,6 +1,8 @@
 //! Intel EPT：四级页表、PFN 辅助函数与监控叶项权限调整（identity / shadow 策略）。
 //!
-//! 当前实现将 **GPA 0..2MiB** 恒等映射到 **HPA 0..2MiB**（512×4KiB PTE），用于教学；`host_pfn≥512` 的 arm 请求将返回错误。
+//! 根簇 **PML4[0]→PDPT[0]→PD** 下按需挂 **PT**：首块 2MiB 预填恒等 RWX；更大 **GPA PFN** 通过 `extra_pts` 按 PD 索引扩展，供 `IOCTL_HV_ARM_PAGE` 与无痕内存 IOCTL 共用。
+
+use alloc::vec::Vec;
 
 use wdk_sys::{
     LARGE_INTEGER, PVOID, SIZE_T, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER,
@@ -20,17 +22,24 @@ fn pa(va: PVOID) -> u64 {
     unsafe { p.QuadPart as u64 }
 }
 
-/// EPT 页表簇（PML4/PDPT/PD/PT 各一页）。
+/// EPT 页表簇（PML4/PDPT/PD 各一页；`pt_va` 为 PD[0] 指向的首个 PT；其余 PD 项按需分配）。
 pub struct EptBundle {
     pub pml4_va: *mut u8,
     pub pdpt_va: *mut u8,
     pub pd_va: *mut u8,
     pub pt_va: *mut u8,
     pub eptp: u64,
+    /// `(PD 索引, PT 页 VA)`，`PD 索引 != 0` 时使用。
+    extra_pts: Vec<(u16, *mut u8)>,
 }
 
 impl EptBundle {
     pub unsafe fn free_all(&mut self) {
+        for (_, pt) in self.extra_pts.drain(..) {
+            if !pt.is_null() {
+                unsafe { MmFreeContiguousMemory(pt.cast()) };
+            }
+        }
         if !self.pt_va.is_null() {
             unsafe { MmFreeContiguousMemory(self.pt_va.cast()) };
             self.pt_va = core::ptr::null_mut();
@@ -135,20 +144,66 @@ pub unsafe fn build_identity_2m() -> Result<EptBundle, wdk_sys::NTSTATUS> {
         pd_va: pd,
         pt_va: pt,
         eptp,
+        extra_pts: Vec::new(),
     })
 }
 
-/// `host_pfn` 必须落在已映射窗口（0..512）。
+unsafe fn pt_va_for_pd_idx(bundle: &mut EptBundle, pd_idx: u16) -> Result<*mut u8, wdk_sys::NTSTATUS> {
+    if pd_idx == 0 {
+        return Ok(bundle.pt_va);
+    }
+    for (i, p) in &bundle.extra_pts {
+        if *i == pd_idx {
+            return Ok(*p);
+        }
+    }
+    let high = highest_any();
+    let pt = unsafe { MmAllocateContiguousMemory(PAGE_SIZE as SIZE_T, high).cast::<u8>() };
+    if pt.is_null() {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    unsafe { core::ptr::write_bytes(pt, 0, PAGE_SIZE) };
+    let pt_pa = pa(pt.cast());
+    let pd_ent = unsafe { bundle.pd_va.cast::<u64>().add(pd_idx as usize) };
+    if unsafe { pd_ent.read_volatile() } != 0 {
+        unsafe { MmFreeContiguousMemory(pt.cast()) };
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    unsafe {
+        pd_ent.write(epte_next(pt_pa));
+    }
+    bundle.extra_pts.push((pd_idx, pt));
+    unsafe { invept_all_global(bundle.eptp) };
+    Ok(pt)
+}
+
+unsafe fn leaf_pte_ptr(bundle: &mut EptBundle, pfn: u64) -> Result<*mut u64, wdk_sys::NTSTATUS> {
+    let pd_idx = ((pfn >> 9) & 0x1FF) as u16;
+    let pt_idx = (pfn & 0x1FF) as usize;
+    let pt_base = unsafe { pt_va_for_pd_idx(bundle, pd_idx)? };
+    Ok(unsafe { pt_base.cast::<u64>().add(pt_idx) })
+}
+
+/// 确保 **恒等** 4KiB 叶（GPA PFN = HPA PFN）存在且为 RWX（无痕 IOCTL / ARM 前置）。
+pub unsafe fn ensure_identity_pfn_rwx(bundle: &mut EptBundle, pfn: u64) -> Result<(), wdk_sys::NTSTATUS> {
+    let pte_ptr = unsafe { leaf_pte_ptr(bundle, pfn)? };
+    if unsafe { pte_ptr.read_volatile() } == 0 {
+        unsafe {
+            pte_ptr.write_volatile(epte_leaf_pfn(pfn, true, true, true));
+            invept_all_global(bundle.eptp);
+        }
+    }
+    Ok(())
+}
+
 pub unsafe fn set_leaf_trap_mask(
-    bundle: &EptBundle,
+    bundle: &mut EptBundle,
     host_pfn: u64,
     trap_mask: u32,
 ) -> Result<(), wdk_sys::NTSTATUS> {
-    if host_pfn >= 512 {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    let pt = bundle.pt_va.cast::<u64>();
-    let mut leaf = unsafe { pt.add(host_pfn as usize).read_volatile() };
+    unsafe { ensure_identity_pfn_rwx(bundle, host_pfn)? };
+    let pte_ptr = unsafe { leaf_pte_ptr(bundle, host_pfn)? };
+    let mut leaf = unsafe { pte_ptr.read_volatile() };
     // trap_mask: bit0 监控读 → 清除 R；bit1 写 → 清除 W；bit2 取指 → 清除 X
     if (trap_mask & 1) != 0 {
         leaf &= !1;
@@ -160,7 +215,7 @@ pub unsafe fn set_leaf_trap_mask(
         leaf &= !4;
     }
     unsafe {
-        pt.add(host_pfn as usize).write_volatile(leaf);
+        pte_ptr.write_volatile(leaf);
     }
     unsafe { invept_all_global(bundle.eptp) };
     Ok(())
@@ -168,7 +223,7 @@ pub unsafe fn set_leaf_trap_mask(
 
 /// 清除 GPA 页在 EPT 叶上的读/写权限（`trap_mask` 语义同 `set_leaf_trap_mask`）。
 pub unsafe fn strip_gpa_page_permissions(
-    bundle: &EptBundle,
+    bundle: &mut EptBundle,
     host_pfn: u64,
     trap_mask: u32,
 ) -> Result<(), wdk_sys::NTSTATUS> {
@@ -177,7 +232,7 @@ pub unsafe fn strip_gpa_page_permissions(
 
 /// 恢复 GPA 页为全 RWX（与 `strip_gpa_page_permissions` 配对）。
 pub unsafe fn restore_gpa_page_full_rwx(
-    bundle: &EptBundle,
+    bundle: &mut EptBundle,
     host_pfn: u64,
 ) -> Result<(), wdk_sys::NTSTATUS> {
     unsafe { set_leaf_full_rwx(bundle, host_pfn) }
@@ -185,19 +240,14 @@ pub unsafe fn restore_gpa_page_full_rwx(
 
 /// 恢复叶为全 RWX（disarm）。
 pub unsafe fn set_leaf_full_rwx(
-    bundle: &EptBundle,
+    bundle: &mut EptBundle,
     host_pfn: u64,
 ) -> Result<(), wdk_sys::NTSTATUS> {
-    if host_pfn >= 512 {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
+    unsafe { ensure_identity_pfn_rwx(bundle, host_pfn)? };
     let leaf = epte_leaf_pfn(host_pfn, true, true, true);
+    let pte_ptr = unsafe { leaf_pte_ptr(bundle, host_pfn)? };
     unsafe {
-        bundle
-            .pt_va
-            .cast::<u64>()
-            .add(host_pfn as usize)
-            .write_volatile(leaf);
+        pte_ptr.write_volatile(leaf);
         invept_all_global(bundle.eptp);
     }
     Ok(())
